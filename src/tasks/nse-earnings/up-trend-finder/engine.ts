@@ -8,8 +8,17 @@ import { broadcastUpdate } from "../../../core/social/facebook.js";
 import { ENV_VARS } from "../../../../lib/constants/index.js";
 import { generateWeeklyMoversImage } from "../top-gainers-losers/generateGainersLosersPost.js";
 import { generateUpTrendImage } from "./generateUpTrendPost.js";
-import { sendTelegramStockImage } from "../../../core/notifier/telegram.js";
+import {
+  sendTelegramStockGallery,
+  sendTelegramStockImage,
+} from "../../../core/notifier/telegram.js";
 import { getFormattedDateInIST } from "../../../../lib/helpers/day.js";
+import {
+  getAllSymbols,
+  saveUpTrendData,
+} from "../../../db/services/upTrendForWeek.js";
+import type { IUpTrendExcelData } from "../../../db/models/index.js";
+import { generateSwingOfTheWeekImage } from "./generateSwingOfTheWeek.js";
 
 async function runUpTrendFinderEngine() {
   const scriptURL = ENV_VARS.STOCK_AGENT_GOOGLE_SHEET as string;
@@ -44,16 +53,34 @@ async function runUpTrendFinderEngine() {
     const updatedData = data.sort((a: any, b: any) => {
       return b.todaychange - a.todaychange;
     });
+
+    // Get the top gainers of the day
     const gainers = getToppersOfTheDay(updatedData);
-    const imageURL = await generateUpTrendImage(gainers);
-    if (imageURL) {
+
+    //Get the Swing of the week data;
+    const swingSymbols = await getAllSymbols();
+    const swingData = updatedData.filter((stock: any) =>
+      swingSymbols.includes(stock.symbol),
+    );
+
+    const santizedSwingData = [...gainers, ...swingData];
+    const upTrendData = await saveUpTrendData(santizedSwingData);
+
+    const upTrendImageURL = await generateUpTrendImage(gainers);
+    const swingOfTheWeekImageURL = await generateSwingOfTheWeekImage(
+      upTrendData as any,
+    );
+
+    console.log("Generated Up-trend Image URL:", swingOfTheWeekImageURL);
+
+    if (upTrendImageURL && swingOfTheWeekImageURL) {
       const todayDate = getFormattedDateInIST("DD MMM YYYY", 0);
-      await sendTelegramStockImage(
-        `Daily Gainers ${todayDate}`,
-        imageURL,
+      await sendTelegramStockGallery(
+        { headline: `Daily Swing Trend ${todayDate}`, xCaption: "" },
+        [upTrendImageURL, swingOfTheWeekImageURL],
         true,
       );
-      console.log("Successfully retrieved data:", imageURL);
+      console.log("Successfully retrieved data:");
       return;
     }
   } catch (error: any) {

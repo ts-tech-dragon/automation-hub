@@ -26,3 +26,21 @@ export interface IFiiDiiData {
   category: "FII/FPI" | "DII";
   netValue: string;
 }
+
+export interface IUpTrendExcelData {
+  symbol: string;
+  stockName: string;
+  currentPrice: number;
+  todaychange: number;
+  Change: number;
+  date: string;
+}
+
+export interface IUpTrendData {
+  symbol: string;
+  name: string;
+  price: number;
+  todayChange: number;
+  weekChange: number;
+  date: string;
+}
