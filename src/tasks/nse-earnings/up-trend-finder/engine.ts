@@ -19,6 +19,7 @@ import {
 } from "../../../db/services/upTrendForWeek.js";
 import type { IUpTrendExcelData } from "../../../db/models/index.js";
 import { generateSwingOfTheWeekImage } from "./generateSwingOfTheWeek.js";
+import { closeDB } from "../../../db/index.js";
 
 async function runUpTrendFinderEngine() {
   const scriptURL = ENV_VARS.STOCK_AGENT_GOOGLE_SHEET as string;
@@ -75,16 +76,23 @@ async function runUpTrendFinderEngine() {
 
     if (upTrendImageURL && swingOfTheWeekImageURL) {
       const todayDate = getFormattedDateInIST("DD MMM YYYY", 0);
-      await sendTelegramStockGallery(
+      await sendTelegramStockImage(
         { headline: `Daily Swing Trend ${todayDate}`, xCaption: "" },
-        [upTrendImageURL, swingOfTheWeekImageURL],
+        upTrendImageURL,
+        true,
+      );
+      await sendTelegramStockImage(
+        { headline: `Swing of the Week ${todayDate}`, xCaption: "" },
+        swingOfTheWeekImageURL,
         true,
       );
       console.log("Successfully retrieved data:");
+      await closeDB();
       return;
     }
   } catch (error: any) {
     console.error("Error calling sheet API:", error.message);
+    await closeDB();
   }
 }
 

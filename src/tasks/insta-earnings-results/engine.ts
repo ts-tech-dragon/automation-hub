@@ -85,6 +85,7 @@ async function runEarningsGenerator() {
     await closeDB();
   } catch (error) {
     console.log("runEarningsGenerator Error : ", (error as Error).message);
+    await closeDB();
   }
 }
 
