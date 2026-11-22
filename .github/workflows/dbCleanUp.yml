@@ -1,0 +1,36 @@
+name: Weekly Cleanup
+
+on:
+  # Trigger 1: For manual button in GitHub UI
+  workflow_dispatch:
+
+  # Trigger 2: For external API calls (Apps Script)
+  repository_dispatch:
+    types: [weekly_cleanup_trigger]
+jobs:
+  run-prep:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 🟢 Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: 📦 Install Dependencies
+        run: npm install
+
+      - name: 📦 Install Dependencies
+        # This is the "Gold Standard" for CI/CD
+        run: npm ci
+
+      - name: 🕦 Run Weekly Cleanup Engine
+        env:
+          DISCORD_ERROR_LOGS_URL: ${{secrets.DISCORD_ERROR_LOGS_URL }}
+          MONGODB_URI: ${{secrets.MONGODB_URI }}
+
+        run: npx tsx src/tasks/cleanup/engine.ts
