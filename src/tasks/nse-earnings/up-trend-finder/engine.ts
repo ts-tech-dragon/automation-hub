@@ -20,6 +20,12 @@ import {
 import type { IUpTrendExcelData } from "../../../db/models/index.js";
 import { generateSwingOfTheWeekImage } from "./generateSwingOfTheWeek.js";
 import { closeDB } from "../../../db/index.js";
+import {
+  getSanitizedDataForRejectionDetection,
+  mergeYahooAnalysis,
+} from "../../../../lib/helpers/nse-results/index.js";
+import type { WatchlistStock } from "../../../../types/index.js";
+import { enrichWatchlist } from "./helpers/analyzeWatchlist.js";
 
 async function runUpTrendFinderEngine() {
   const scriptURL = ENV_VARS.STOCK_AGENT_GOOGLE_SHEET as string;
@@ -60,16 +66,25 @@ async function runUpTrendFinderEngine() {
 
     //Get the Swing of the week data;
     const swingSymbols = await getAllSymbols();
+
     const swingData = updatedData.filter((stock: any) =>
       swingSymbols.includes(stock.symbol),
     );
 
     const santizedSwingData = [...gainers, ...swingData];
     const upTrendData = await saveUpTrendData(santizedSwingData);
-
     const upTrendImageURL = await generateUpTrendImage(gainers);
-    const swingOfTheWeekImageURL = await generateSwingOfTheWeekImage(
+
+    //Swing of the Week
+    const rejectionData = getSanitizedDataForRejectionDetection(
       upTrendData as any,
+    );
+
+    const enrichedData = await enrichWatchlist(rejectionData);
+    const mergedData = mergeYahooAnalysis(upTrendData as any, enrichedData);
+
+    const swingOfTheWeekImageURL = await generateSwingOfTheWeekImage(
+      mergedData as any,
     );
 
     console.log("Generated Up-trend Image URL:", swingOfTheWeekImageURL);

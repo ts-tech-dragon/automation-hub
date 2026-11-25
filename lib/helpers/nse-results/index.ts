@@ -1,3 +1,6 @@
+import type { EnrichedWatchlistItem } from "../../../src/tasks/nse-earnings/up-trend-finder/helpers/analyzeWatchlist.js";
+import type { WatchlistStock } from "../../../types/index.js";
+
 export function formatNSEResultMessage(data: any) {
   const {
     company_name = "",
@@ -89,3 +92,69 @@ export const getDividendAmount = (subject = "") => {
 
   return Number(stringTotal.toFixed(2));
 };
+
+export const getSanitizedDataForRejectionDetection = (
+  data: WatchlistStock[],
+) => {
+  return data.map((item) => {
+    let updatedSymbol = item.symbol.trim().toUpperCase();
+
+    if (updatedSymbol.startsWith("NSE:")) {
+      updatedSymbol = `${updatedSymbol.replace("NSE:", "")}.NS`;
+    } else if (updatedSymbol.startsWith("BOM:")) {
+      updatedSymbol = `${updatedSymbol.replace("BOM:", "")}.BO`;
+    }
+
+    return {
+      symbol: updatedSymbol,
+      name: item.name,
+      change1W: item.weekChange,
+      change1D: item.todayChange,
+      price: item.price,
+    };
+  });
+};
+
+export interface OriginalStockItem {
+  _id: unknown; // ObjectId | string
+  symbol: string;
+  date: Date;
+  name: string;
+  price: number;
+  todayChange: number;
+  weekChange: number;
+}
+
+export type StockWithAnalysis<T extends OriginalStockItem = OriginalStockItem> =
+  T & {
+    pattern: string | null;
+    stage: EnrichedWatchlistItem["stage"];
+    supportLevel: number | null;
+    analysisReason: string | null;
+  };
+
+const buildMatchKey = (name: string, price: number): string =>
+  `${name.trim().toLowerCase()}|${Number(price).toFixed(2)}`;
+
+export function mergeYahooAnalysis<T extends OriginalStockItem>(
+  originalItems: T[],
+  yahooResults: EnrichedWatchlistItem[],
+): StockWithAnalysis<T>[] {
+  const resultMap = new Map<string, EnrichedWatchlistItem>();
+
+  for (const res of yahooResults) {
+    resultMap.set(buildMatchKey(res.name, res.price), res);
+  }
+
+  return originalItems.map((item) => {
+    const match = resultMap.get(buildMatchKey(item.name, item.price));
+
+    return {
+      ...item,
+      pattern: match?.pattern ?? null,
+      stage: match?.stage ?? "none",
+      supportLevel: match?.supportLevel ?? null,
+      analysisReason: match?.analysisReason ?? null,
+    };
+  });
+}
