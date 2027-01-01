@@ -16,6 +16,9 @@ import {
   toTradingViewSymbol,
   type SniperStatus,
 } from "./sniperEvaluator.js";
+import { scrapperBrowser } from "../../core/scrapper/index.js";
+import { renderWeeklyChartBuffer } from "./chartGenerator.js";
+import { fetchWeeklyCandles } from "./sniperEvaluator.js";
 
 interface SniperWatchDoc {
   symbol: string; // e.g. "LAURUSLABS"
@@ -67,20 +70,66 @@ async function syncDiscordCommands(db: Db) {
         .sort({ addedAt: -1 })
         .toArray();
 
-      const lines =
-        active.length > 0
-          ? active.map(
-              (s) =>
-                `• **${s.symbol}** — Floor: \`₹${s.targetSupport}\` | Last: \`₹${s.lastCheckedPrice ?? "-"}\` | \`${s.status}\``,
-            )
-          : ["No active stocks being tracked."];
+      if (active.length === 0) {
+        await sendDiscordSniperEmbed({
+          title: "📋 Active Sniper Watchlist (0)",
+          description: "No active stocks being tracked.",
+          color: COLORS.INFO,
+          timestamp: new Date().toISOString(),
+        });
+        await reactToDiscordMessage(msg.id, "✅");
+        continue;
+      }
 
-      await sendDiscordSniperEmbed({
-        title: `📋 Active Sniper Watchlist (${active.length})`,
-        description: lines.join("\n"),
-        color: COLORS.INFO,
-        timestamp: new Date().toISOString(),
-      });
+      const { page, context, browser } = await scrapperBrowser();
+      try {
+        for (const stock of active) {
+          const weeklyCandles = await fetchWeeklyCandles(stock.yahooSymbol);
+          const chartBuffer =
+            weeklyCandles.length > 0
+              ? await renderWeeklyChartBuffer(page, {
+                  symbol: stock.symbol,
+                  candles: weeklyCandles,
+                  targetSupport: stock.targetSupport,
+                  status: stock.status,
+                })
+              : undefined;
+
+          const tvSymbol = toTradingViewSymbol(stock.yahooSymbol);
+
+          await sendDiscordSniperEmbed(
+            {
+              title: `📊 ${stock.symbol} (1W Chart)`,
+              url: `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`,
+              color: COLORS.INFO,
+              fields: [
+                {
+                  name: "Floor",
+                  value: `₹${stock.targetSupport}`,
+                  inline: true,
+                },
+                {
+                  name: "Last Price",
+                  value: `₹${stock.lastCheckedPrice ?? "-"}`,
+                  inline: true,
+                },
+                { name: "Status", value: stock.status, inline: true },
+              ],
+              footer: {
+                text: "1W Timeframe • Dashed Blue Line = Target Support",
+              },
+              timestamp: new Date().toISOString(),
+            },
+            chartBuffer,
+            `${stock.symbol.toLowerCase()}_1w.png`,
+          );
+        }
+      } finally {
+        await page?.close().catch(() => {});
+        await context?.close().catch(() => {});
+        await browser?.close().catch(() => {});
+      }
+
       await reactToDiscordMessage(msg.id, "✅");
       continue;
     }
@@ -181,75 +230,110 @@ async function runSniperScan(db: Db) {
 
   console.log(`🔎 Scanning ${activeItems.length} active sniper stocks...`);
 
-  for (const item of activeItems) {
-    try {
-      const candles = await fetchRecentDailyCandles(item.yahooSymbol, 35);
-      const evalResult = evaluateSniperTarget(
-        candles,
-        item.targetSupport,
-        item.zonePct,
-      );
+  // Lazy-init browser only if at least one stock actually needs a chart alert
+  let browserSession: Awaited<ReturnType<typeof scrapperBrowser>> | null = null;
 
-      if (!evalResult) continue;
+  try {
+    for (const item of activeItems) {
+      try {
+        const candles = await fetchRecentDailyCandles(item.yahooSymbol, 35);
+        const evalResult = evaluateSniperTarget(
+          candles,
+          item.targetSupport,
+          item.zonePct,
+        );
 
-      const shouldAlert =
-        (evalResult.status === "TRIGGERED" ||
-          evalResult.status === "INVALIDATED" ||
-          evalResult.status === "IN_ZONE") &&
-        item.lastAlertedStatus !== evalResult.status;
+        if (!evalResult) continue;
 
-      if (shouldAlert) {
-        const tvSymbol = toTradingViewSymbol(item.yahooSymbol);
-        const titlePrefix =
-          evalResult.status === "TRIGGERED"
-            ? "🎯 SNIPER BUY REJECTION"
-            : evalResult.status === "IN_ZONE"
-              ? "👀 ENTERED SUPPORT ZONE"
-              : "🛑 SUPPORT BROKEN (REMOVED)";
+        const shouldAlert =
+          (evalResult.status === "TRIGGERED" ||
+            evalResult.status === "INVALIDATED" ||
+            evalResult.status === "IN_ZONE") &&
+          item.lastAlertedStatus !== evalResult.status;
 
-        await sendDiscordSniperEmbed({
-          title: `${titlePrefix}: ${item.symbol}`,
-          url: `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`,
-          description: evalResult.signalNote,
-          color:
-            COLORS[evalResult.status as keyof typeof COLORS] || COLORS.INFO,
-          fields: [
+        if (shouldAlert) {
+          let chartBuffer: Buffer | undefined;
+          try {
+            const weeklyCandles = await fetchWeeklyCandles(item.yahooSymbol);
+            if (weeklyCandles.length > 0) {
+              browserSession ??= await scrapperBrowser();
+              chartBuffer = await renderWeeklyChartBuffer(browserSession.page, {
+                symbol: item.symbol,
+                candles: weeklyCandles,
+                targetSupport: item.targetSupport,
+                status: evalResult.status,
+              });
+            }
+          } catch (chartErr) {
+            console.error(
+              `Chart render failed for ${item.symbol}:`,
+              (chartErr as Error).message,
+            );
+          }
+
+          const tvSymbol = toTradingViewSymbol(item.yahooSymbol);
+          const titlePrefix =
+            evalResult.status === "TRIGGERED"
+              ? "🎯 SNIPER BUY REJECTION"
+              : evalResult.status === "IN_ZONE"
+                ? "👀 ENTERED SUPPORT ZONE"
+                : "🛑 SUPPORT BROKEN (REMOVED)";
+
+          await sendDiscordSniperEmbed(
             {
-              name: "Current Price",
-              value: `₹${evalResult.latestPrice} (${evalResult.todayChangePct >= 0 ? "+" : ""}${evalResult.todayChangePct}%)`,
-              inline: true,
+              title: `${titlePrefix}: ${item.symbol}`,
+              url: `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`,
+              description: evalResult.signalNote,
+              color:
+                COLORS[evalResult.status as keyof typeof COLORS] ?? COLORS.INFO,
+              fields: [
+                {
+                  name: "Current Price",
+                  value: `₹${evalResult.latestPrice} (${evalResult.todayChangePct >= 0 ? "+" : ""}${evalResult.todayChangePct}%)`,
+                  inline: true,
+                },
+                {
+                  name: "Your Floor",
+                  value: `₹${item.targetSupport}`,
+                  inline: true,
+                },
+                {
+                  name: "Day Low / Wick",
+                  value: `₹${evalResult.dayLow} (${evalResult.wickPct}% wick)`,
+                  inline: true,
+                },
+              ],
+              footer: { text: "1W Chart • Click title to open TradingView" },
+              timestamp: now.toISOString(),
             },
-            {
-              name: "Your Floor",
-              value: `₹${item.targetSupport}`,
-              inline: true,
-            },
-            {
-              name: "Day Low / Wick",
-              value: `₹${evalResult.dayLow} (${evalResult.wickPct}% wick)`,
-              inline: true,
-            },
-          ],
-          footer: { text: "Click title to open TradingView chart" },
-          timestamp: now.toISOString(),
-        });
-      }
+            chartBuffer,
+            `${item.symbol.toLowerCase()}_1w.png`,
+          );
+        }
 
-      await watchCol.updateOne(
-        { _id: item._id },
-        {
-          $set: {
-            status: evalResult.status,
-            lastCheckedPrice: evalResult.latestPrice,
-            ...(shouldAlert
-              ? { lastAlertedStatus: evalResult.status, lastAlertedAt: now }
-              : {}),
+        await watchCol.updateOne(
+          { _id: item._id },
+          {
+            $set: {
+              status: evalResult.status,
+              lastCheckedPrice: evalResult.latestPrice,
+              ...(shouldAlert
+                ? { lastAlertedStatus: evalResult.status, lastAlertedAt: now }
+                : {}),
+            },
           },
-        },
-      );
-    } catch (err) {
-      console.error(`Scan failed for ${item.symbol}:`, (err as Error).message);
+        );
+      } catch (err) {
+        console.error(
+          `Scan failed for ${item.symbol}:`,
+          (err as Error).message,
+        );
+      }
     }
+  } finally {
+    await browserSession?.page?.close().catch(() => {});
+    await browserSession?.context?.close().catch(() => {});
+    await browserSession?.browser?.close().catch(() => {});
   }
 }
 

@@ -168,3 +168,33 @@ export function evaluateSniperTarget(
     signalNote: `${distanceToSupportPct.toFixed(1)}% above target floor`,
   };
 }
+
+export async function fetchWeeklyCandles(
+  yahooSymbol: string,
+  lookbackDays = 550,
+): Promise<Candle[]> {
+  const period1 = new Date();
+  period1.setDate(period1.getDate() - lookbackDays);
+
+  const result: any = await yahooFinance.chart(yahooSymbol, {
+    period1,
+    interval: "1wk",
+  });
+
+  return (result?.quotes ?? [])
+    .filter(
+      (q: any) =>
+        q.open !== null &&
+        q.close !== null &&
+        q.low !== null &&
+        q.high !== null,
+    )
+    .map((q: any) => ({
+      date: q.date,
+      open: q.open as number,
+      high: q.high as number,
+      low: q.low as number,
+      close: q.close as number,
+      volume: q.volume ?? 0,
+    }));
+}

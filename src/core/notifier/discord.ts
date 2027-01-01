@@ -299,16 +299,46 @@ export async function reactToDiscordMessage(
 
 export async function sendDiscordSniperEmbed(
   embed: DiscordEmbed,
+  imageBuffer?: Buffer,
+  fileName = "chart.png",
   channelId = ENV_VARS.DISCORD_SNIPER_CHANNEL_ID || "",
 ): Promise<void> {
   if (!channelId || !ENV_VARS.DISCORD_BOT_TOKEN) return;
 
   try {
-    await axios.post(
-      `${DISCORD_API_BASE}/channels/${channelId}/messages`,
-      { embeds: [embed] },
-      { headers: getBotHeaders() },
-    );
+    if (imageBuffer) {
+      const formData = new FormData();
+      const embedWithImage = {
+        ...embed,
+        image: { url: `attachment://${fileName}` },
+      };
+
+      formData.append(
+        "payload_json",
+        JSON.stringify({ embeds: [embedWithImage] }),
+      );
+      formData.append(
+        "files[0]",
+        new Blob([new Uint8Array(imageBuffer)], { type: "image/png" }),
+        fileName,
+      );
+
+      await axios.post(
+        `${DISCORD_API_BASE}/channels/${channelId}/messages`,
+        formData,
+        {
+          headers: {
+            Authorization: `Bot ${ENV_VARS.DISCORD_BOT_TOKEN}`,
+          },
+        },
+      );
+    } else {
+      await axios.post(
+        `${DISCORD_API_BASE}/channels/${channelId}/messages`,
+        { embeds: [embed] },
+        { headers: getBotHeaders() },
+      );
+    }
   } catch (err) {
     console.error("Failed to send Sniper embed:", (err as Error).message);
     await sendErrorToDiscord(err, "SNIPER DISCORD ERROR");
