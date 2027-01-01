@@ -6,27 +6,20 @@ import {
   reactToDiscordMessage,
   sendDiscordSniperEmbed,
   sendErrorToDiscord,
-} from "../../core/notifier/discord.js"; // <-- adjust to your existing Discord file path
+} from "../../core/notifier/discord.js";
+import { scrapperBrowser } from "../../core/scrapper/index.js";
 import connectDB, { closeDB } from "../../db/index.js";
+import { renderWeeklyChartBuffer } from "./chartGenerator.js";
+import { analyzeStockSetup, type SetupVerdict } from "./setupAnalyzer.js";
 import {
   autoDetectSupportFloor,
   evaluateSniperTarget,
   fetchRecentDailyCandles,
+  fetchWeeklyCandles,
   normalizeToYahooSymbol,
   toTradingViewSymbol,
   type SniperStatus,
 } from "./sniperEvaluator.js";
-import { scrapperBrowser } from "../../core/scrapper/index.js";
-import { renderWeeklyChartBuffer } from "./chartGenerator.js";
-import { fetchWeeklyCandles } from "./sniperEvaluator.js";
-import { analyzeStockSetup, type SetupVerdict } from "./setupAnalyzer.js";
-
-const VERDICT_COLORS: Record<SetupVerdict, number> = {
-  BUY_SETUP: 0x2ed573, // Green
-  WATCH_CLOSE: 0xffa502, // Amber
-  WAIT: 0x38bdf8, // Blue
-  AVOID: 0xff4757, // Red
-};
 
 interface SniperWatchDoc {
   symbol: string; // e.g. "LAURUSLABS"
@@ -40,6 +33,20 @@ interface SniperWatchDoc {
   lastAlertedStatus?: SniperStatus;
   lastAlertedAt?: Date;
 }
+
+interface AnalyzedItem {
+  stock: SniperWatchDoc;
+  weeklyCandles: Awaited<ReturnType<typeof fetchWeeklyCandles>>;
+  summary: ReturnType<typeof analyzeStockSetup>;
+  latestClose: number | undefined;
+}
+
+const VERDICT_COLORS: Record<SetupVerdict, number> = {
+  BUY_SETUP: 0x2ed573, // Green
+  WATCH_CLOSE: 0xffa502, // Amber
+  WAIT: 0x38bdf8, // Blue
+  AVOID: 0xff4757, // Red
+};
 
 const COLORS = {
   TRIGGERED: 0x2ed573, // Green
@@ -71,6 +78,139 @@ async function syncDiscordCommands(db: Db) {
     const parts = text.split(/\s+/);
     const cmd = (parts[0] ?? "").toUpperCase();
 
+    // Command 0: Single-stock lookup -> CHECK <SYMBOL> [FLOOR] | LIST <SYMBOL>
+    if (
+      cmd === "CHECK" ||
+      cmd === "GET" ||
+      (cmd === "LIST" && Boolean(parts[1]))
+    ) {
+      const rawTarget = (parts[1] ?? "").toUpperCase();
+      const cleanSymbol = rawTarget
+        .replace(/^(NSE:|BOM:)/, "")
+        .replace(/\.(NS|BO)$/, "");
+
+      if (!cleanSymbol) {
+        await reactToDiscordMessage(msg.id, "❌").catch(() => {});
+        continue;
+      }
+
+      try {
+        const existing = await watchCol.findOne({ symbol: cleanSymbol });
+        const yahooSymbol =
+          existing?.yahooSymbol ?? normalizeToYahooSymbol(rawTarget);
+
+        const [dailyCandles, weeklyCandles] = await Promise.all([
+          fetchRecentDailyCandles(yahooSymbol, 90),
+          fetchWeeklyCandles(yahooSymbol),
+        ]);
+
+        if (dailyCandles.length === 0 && weeklyCandles.length === 0) {
+          throw new Error(`No candles found for ${yahooSymbol}`);
+        }
+
+        const overrideFloor = parts[2] ? Number(parts[2]) : NaN;
+        const hasOverride = !Number.isNaN(overrideFloor) && overrideFloor > 0;
+        const resolvedFloor = hasOverride
+          ? overrideFloor
+          : existing
+            ? existing.targetSupport
+            : autoDetectSupportFloor(dailyCandles.slice(-35));
+
+        if (!resolvedFloor) {
+          throw new Error(
+            `Could not determine support floor for ${cleanSymbol}`,
+          );
+        }
+
+        const stockStatus: SniperStatus = hasOverride
+          ? "WAITING"
+          : (existing?.status ?? "WAITING");
+        const trackingNote = hasOverride
+          ? "PREVIEW (CUSTOM FLOOR)"
+          : existing
+            ? stockStatus
+            : "PREVIEW (NOT SAVED)";
+
+        const summary = analyzeStockSetup(
+          dailyCandles,
+          weeklyCandles,
+          resolvedFloor,
+          stockStatus,
+        );
+
+        const latestClose =
+          dailyCandles[dailyCandles.length - 1]?.close ??
+          weeklyCandles[weeklyCandles.length - 1]?.close ??
+          existing?.lastCheckedPrice;
+
+        let chartBuffer: Buffer | undefined;
+        if (weeklyCandles.length > 0) {
+          let browserSession: Awaited<
+            ReturnType<typeof scrapperBrowser>
+          > | null = null;
+          try {
+            browserSession = await scrapperBrowser();
+            chartBuffer = await renderWeeklyChartBuffer(
+              browserSession.context,
+              {
+                symbol: cleanSymbol,
+                candles: weeklyCandles,
+                targetSupport: resolvedFloor,
+                status: stockStatus,
+                summary,
+              },
+            );
+          } catch (chartErr) {
+            console.error(
+              `Chart render failed for ${cleanSymbol}:`,
+              (chartErr as Error).message,
+            );
+          } finally {
+            await browserSession?.page?.close().catch(() => {});
+            await browserSession?.context?.close().catch(() => {});
+            await browserSession?.browser?.close().catch(() => {});
+          }
+        }
+
+        const tvSymbol = toTradingViewSymbol(yahooSymbol);
+
+        await sendDiscordSniperEmbed(
+          {
+            title: `📊 ${cleanSymbol} — ${summary.verdictLabel} (${summary.score}/100)`,
+            url: `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`,
+            description: summary.summaryText,
+            color: VERDICT_COLORS[summary.verdict],
+            fields: [
+              { name: "Floor", value: `₹${resolvedFloor}`, inline: true },
+              {
+                name: "Last Price",
+                value:
+                  latestClose !== undefined
+                    ? `₹${Number(latestClose.toFixed(2))}`
+                    : "-",
+                inline: true,
+              },
+              { name: "Status", value: trackingNote, inline: true },
+            ],
+            footer: { text: "1W Chart • Blue = Support | Amber = 20W EMA" },
+            timestamp: new Date().toISOString(),
+          },
+          chartBuffer,
+          `${cleanSymbol.toLowerCase()}_1w.png`,
+        );
+
+        await reactToDiscordMessage(msg.id, "✅").catch(() => {});
+      } catch (err) {
+        console.error(
+          `Single check failed for ${rawTarget}:`,
+          (err as Error).message,
+        );
+        await reactToDiscordMessage(msg.id, "❌").catch(() => {});
+      }
+
+      continue;
+    }
+
     // Command 1: LIST
     if (cmd === "LIST") {
       const active = await watchCol
@@ -84,13 +224,12 @@ async function syncDiscordCommands(db: Db) {
           color: COLORS.INFO,
           timestamp: new Date().toISOString(),
         });
-        await reactToDiscordMessage(msg.id, "✅");
+        await reactToDiscordMessage(msg.id, "✅").catch(() => {});
         continue;
       }
 
-      // Fetch & score all stocks first so we can sort highest score first
-      const analyzed = await Promise.all(
-        active.map(async (stock) => {
+      const settled = await Promise.allSettled(
+        active.map(async (stock): Promise<AnalyzedItem> => {
           const [dailyCandles, weeklyCandles] = await Promise.all([
             fetchRecentDailyCandles(stock.yahooSymbol, 90),
             fetchWeeklyCandles(stock.yahooSymbol),
@@ -101,25 +240,61 @@ async function syncDiscordCommands(db: Db) {
             stock.targetSupport,
             stock.status,
           );
-          return { stock, weeklyCandles, summary };
+          const latestClose =
+            dailyCandles[dailyCandles.length - 1]?.close ??
+            weeklyCandles[weeklyCandles.length - 1]?.close ??
+            stock.lastCheckedPrice;
+
+          return { stock, weeklyCandles, summary, latestClose };
         }),
       );
 
+      const analyzed: AnalyzedItem[] = [];
+      for (const result of settled) {
+        if (result.status === "fulfilled") {
+          analyzed.push(result.value);
+        } else {
+          const errMsg =
+            result.reason instanceof Error
+              ? result.reason.message
+              : String(result.reason);
+          console.error("LIST fetch failed:", errMsg);
+        }
+      }
+
+      if (analyzed.length === 0) {
+        await reactToDiscordMessage(msg.id, "❌").catch(() => {});
+        continue;
+      }
+
       analyzed.sort((a, b) => b.summary.score - a.summary.score);
 
-      const { page, context, browser } = await scrapperBrowser();
+      let browserSession: Awaited<ReturnType<typeof scrapperBrowser>> | null =
+        null;
+
       try {
-        for (const { stock, weeklyCandles, summary } of analyzed) {
-          const chartBuffer =
-            weeklyCandles.length > 0
-              ? await renderWeeklyChartBuffer(context, {
+        for (const { stock, weeklyCandles, summary, latestClose } of analyzed) {
+          let chartBuffer: Buffer | undefined;
+          try {
+            if (weeklyCandles.length > 0) {
+              browserSession ??= await scrapperBrowser();
+              chartBuffer = await renderWeeklyChartBuffer(
+                browserSession.context,
+                {
                   symbol: stock.symbol,
                   candles: weeklyCandles,
                   targetSupport: stock.targetSupport,
                   status: stock.status,
                   summary,
-                })
-              : undefined;
+                },
+              );
+            }
+          } catch (chartErr) {
+            console.error(
+              `Chart render failed for ${stock.symbol}:`,
+              (chartErr as Error).message,
+            );
+          }
 
           const tvSymbol = toTradingViewSymbol(stock.yahooSymbol);
 
@@ -137,7 +312,10 @@ async function syncDiscordCommands(db: Db) {
                 },
                 {
                   name: "Last Price",
-                  value: `₹${stock.lastCheckedPrice ?? "-"}`,
+                  value:
+                    latestClose !== undefined
+                      ? `₹${Number(latestClose.toFixed(2))}`
+                      : "-",
                   inline: true,
                 },
                 { name: "Status", value: stock.status, inline: true },
@@ -150,12 +328,12 @@ async function syncDiscordCommands(db: Db) {
           );
         }
       } finally {
-        await page?.close().catch(() => {});
-        await context?.close().catch(() => {});
-        await browser?.close().catch(() => {});
+        await browserSession?.page?.close().catch(() => {});
+        await browserSession?.context?.close().catch(() => {});
+        await browserSession?.browser?.close().catch(() => {});
       }
 
-      await reactToDiscordMessage(msg.id, "✅");
+      await reactToDiscordMessage(msg.id, "✅").catch(() => {});
       continue;
     }
 
@@ -167,12 +345,12 @@ async function syncDiscordCommands(db: Db) {
         .replace(/\.(NS|BO)$/, "");
 
       if (!target) {
-        await reactToDiscordMessage(msg.id, "❌");
+        await reactToDiscordMessage(msg.id, "❌").catch(() => {});
         continue;
       }
 
       await watchCol.deleteOne({ symbol: target });
-      await reactToDiscordMessage(msg.id, "🗑️");
+      await reactToDiscordMessage(msg.id, "🗑️").catch(() => {});
       continue;
     }
 
@@ -220,13 +398,13 @@ async function syncDiscordCommands(db: Db) {
         { upsert: true },
       );
 
-      await reactToDiscordMessage(msg.id, "✅");
+      await reactToDiscordMessage(msg.id, "✅").catch(() => {});
       console.log(
         `🎯 Added ${cleanSymbol} (${yahooSymbol}) | Floor: ₹${targetSupport}`,
       );
     } catch (err) {
       console.error(`Could not add ${cmd}:`, (err as Error).message);
-      await reactToDiscordMessage(msg.id, "❌");
+      await reactToDiscordMessage(msg.id, "❌").catch(() => {});
     }
   }
 
@@ -275,17 +453,18 @@ async function runSniperScan(db: Db) {
             evalResult.status === "INVALIDATED" ||
             evalResult.status === "IN_ZONE") &&
           item.lastAlertedStatus !== evalResult.status;
+
         if (shouldAlert) {
           let chartBuffer: Buffer | undefined;
           try {
             const weeklyCandles = await fetchWeeklyCandles(item.yahooSymbol);
-            const summary = analyzeStockSetup(
-              candles,
-              weeklyCandles,
-              item.targetSupport,
-              evalResult.status,
-            );
             if (weeklyCandles.length > 0) {
+              const summary = analyzeStockSetup(
+                candles,
+                weeklyCandles,
+                item.targetSupport,
+                evalResult.status,
+              );
               browserSession ??= await scrapperBrowser();
               chartBuffer = await renderWeeklyChartBuffer(
                 browserSession.context,
@@ -337,7 +516,7 @@ async function runSniperScan(db: Db) {
                   inline: true,
                 },
               ],
-              footer: { text: "1W Chart • Click title to open TradingView" },
+              footer: { text: "1W Chart • Blue = Support | Amber = 20W EMA" },
               timestamp: now.toISOString(),
             },
             chartBuffer,
@@ -380,11 +559,19 @@ async function main() {
   if (!db) throw new Error("Failed to connect to MongoDB");
 
   try {
-    await syncDiscordCommands(db);
-    await runSniperScan(db);
-  } catch (error) {
-    console.error("Stock Sniper Engine failed:", (error as Error).message);
-    await sendErrorToDiscord(error, "STOCK SNIPER ENGINE ERROR");
+    try {
+      await syncDiscordCommands(db);
+    } catch (err) {
+      console.error("Discord command sync failed:", (err as Error).message);
+      await sendErrorToDiscord(err, "SNIPER DISCORD SYNC ERROR");
+    }
+
+    try {
+      await runSniperScan(db);
+    } catch (err) {
+      console.error("Stock Sniper scan failed:", (err as Error).message);
+      await sendErrorToDiscord(err, "STOCK SNIPER SCAN ERROR");
+    }
   } finally {
     await closeDB();
   }
