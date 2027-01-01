@@ -19,6 +19,14 @@ import {
 import { scrapperBrowser } from "../../core/scrapper/index.js";
 import { renderWeeklyChartBuffer } from "./chartGenerator.js";
 import { fetchWeeklyCandles } from "./sniperEvaluator.js";
+import { analyzeStockSetup, type SetupVerdict } from "./setupAnalyzer.js";
+
+const VERDICT_COLORS: Record<SetupVerdict, number> = {
+  BUY_SETUP: 0x2ed573, // Green
+  WATCH_CLOSE: 0xffa502, // Amber
+  WAIT: 0x38bdf8, // Blue
+  AVOID: 0xff4757, // Red
+};
 
 interface SniperWatchDoc {
   symbol: string; // e.g. "LAURUSLABS"
@@ -67,7 +75,6 @@ async function syncDiscordCommands(db: Db) {
     if (cmd === "LIST") {
       const active = await watchCol
         .find({ status: { $in: ["WAITING", "IN_ZONE"] } })
-        .sort({ addedAt: -1 })
         .toArray();
 
       if (active.length === 0) {
@@ -81,17 +88,36 @@ async function syncDiscordCommands(db: Db) {
         continue;
       }
 
+      // Fetch & score all stocks first so we can sort highest score first
+      const analyzed = await Promise.all(
+        active.map(async (stock) => {
+          const [dailyCandles, weeklyCandles] = await Promise.all([
+            fetchRecentDailyCandles(stock.yahooSymbol, 90),
+            fetchWeeklyCandles(stock.yahooSymbol),
+          ]);
+          const summary = analyzeStockSetup(
+            dailyCandles,
+            weeklyCandles,
+            stock.targetSupport,
+            stock.status,
+          );
+          return { stock, weeklyCandles, summary };
+        }),
+      );
+
+      analyzed.sort((a, b) => b.summary.score - a.summary.score);
+
       const { page, context, browser } = await scrapperBrowser();
       try {
-        for (const stock of active) {
-          const weeklyCandles = await fetchWeeklyCandles(stock.yahooSymbol);
+        for (const { stock, weeklyCandles, summary } of analyzed) {
           const chartBuffer =
             weeklyCandles.length > 0
-              ? await renderWeeklyChartBuffer(page, {
+              ? await renderWeeklyChartBuffer(context, {
                   symbol: stock.symbol,
                   candles: weeklyCandles,
                   targetSupport: stock.targetSupport,
                   status: stock.status,
+                  summary,
                 })
               : undefined;
 
@@ -99,9 +125,10 @@ async function syncDiscordCommands(db: Db) {
 
           await sendDiscordSniperEmbed(
             {
-              title: `📊 ${stock.symbol} (1W Chart)`,
+              title: `📊 ${stock.symbol} — ${summary.verdictLabel} (${summary.score}/100)`,
               url: `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSymbol)}`,
-              color: COLORS.INFO,
+              description: summary.summaryText,
+              color: VERDICT_COLORS[summary.verdict],
               fields: [
                 {
                   name: "Floor",
@@ -115,9 +142,7 @@ async function syncDiscordCommands(db: Db) {
                 },
                 { name: "Status", value: stock.status, inline: true },
               ],
-              footer: {
-                text: "1W Timeframe • Dashed Blue Line = Target Support",
-              },
+              footer: { text: "1W Chart • Blue = Support | Amber = 20W EMA" },
               timestamp: new Date().toISOString(),
             },
             chartBuffer,
@@ -236,7 +261,7 @@ async function runSniperScan(db: Db) {
   try {
     for (const item of activeItems) {
       try {
-        const candles = await fetchRecentDailyCandles(item.yahooSymbol, 35);
+        const candles = await fetchRecentDailyCandles(item.yahooSymbol, 90);
         const evalResult = evaluateSniperTarget(
           candles,
           item.targetSupport,
@@ -250,19 +275,28 @@ async function runSniperScan(db: Db) {
             evalResult.status === "INVALIDATED" ||
             evalResult.status === "IN_ZONE") &&
           item.lastAlertedStatus !== evalResult.status;
-
         if (shouldAlert) {
           let chartBuffer: Buffer | undefined;
           try {
             const weeklyCandles = await fetchWeeklyCandles(item.yahooSymbol);
+            const summary = analyzeStockSetup(
+              candles,
+              weeklyCandles,
+              item.targetSupport,
+              evalResult.status,
+            );
             if (weeklyCandles.length > 0) {
               browserSession ??= await scrapperBrowser();
-              chartBuffer = await renderWeeklyChartBuffer(browserSession.page, {
-                symbol: item.symbol,
-                candles: weeklyCandles,
-                targetSupport: item.targetSupport,
-                status: evalResult.status,
-              });
+              chartBuffer = await renderWeeklyChartBuffer(
+                browserSession.context,
+                {
+                  symbol: item.symbol,
+                  candles: weeklyCandles,
+                  targetSupport: item.targetSupport,
+                  status: evalResult.status,
+                  summary,
+                },
+              );
             }
           } catch (chartErr) {
             console.error(
