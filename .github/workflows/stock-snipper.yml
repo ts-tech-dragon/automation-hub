@@ -28,4 +28,4 @@ jobs:
           MONGODB_URI: ${{secrets.MONGODB_URI }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
           DISCORD_SNIPER_CHANNEL_ID: ${{ secrets.DISCORD_SNIPER_CHANNEL_ID }}
-        run: npx tsx src/tasks/stock-sniper/engine.ts
+        run: npx tsx src/tasks/stock-snipper/engine.ts
