@@ -1,0 +1,31 @@
+name: Stock Sniper Tracker
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 12:30 PM IST (07:00 UTC) and 3:10 PM IST (09:40 UTC), Mon-Fri
+    - cron: "0 7 * * 1-5"
+    - cron: "40 9 * * 1-5"
+
+jobs:
+  run-sniper:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 🟢 Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: 📦 Install Dependencies
+        run: npm install
+
+      - name: 🎯 Run Stock Sniper Engine
+        env:
+          MONGODB_URI: ${{secrets.MONGODB_URI }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_SNIPER_CHANNEL_ID: ${{ secrets.DISCORD_SNIPER_CHANNEL_ID }}
+        run: npx tsx src/tasks/stock-sniper/engine.ts

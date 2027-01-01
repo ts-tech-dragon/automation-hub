@@ -238,3 +238,79 @@ export async function sendNSEResultDiscordNotification(
     sendErrorToDiscord(err, "NSE DISCORD ERROR", data);
   }
 }
+
+const DISCORD_API_BASE = "https://discord.com/api/v10";
+
+export interface DiscordMessage {
+  id: string;
+  content: string;
+  author: { id: string; username: string; bot?: boolean };
+  timestamp: string;
+}
+
+export interface DiscordEmbed {
+  title: string;
+  description?: string;
+  url?: string;
+  color: number;
+  fields?: { name: string; value: string; inline?: boolean }[];
+  footer?: { text: string };
+  timestamp?: string;
+}
+
+const getBotHeaders = () => ({
+  Authorization: `Bot ${ENV_VARS.DISCORD_BOT_TOKEN || ""}`,
+  "Content-Type": "application/json",
+});
+
+export async function fetchNewDiscordMessages(
+  afterMessageId?: string | null,
+  channelId = ENV_VARS.DISCORD_SNIPER_CHANNEL_ID || "",
+): Promise<DiscordMessage[]> {
+  if (!channelId || !ENV_VARS.DISCORD_BOT_TOKEN) return [];
+
+  const query = afterMessageId
+    ? `?after=${afterMessageId}&limit=50`
+    : `?limit=20`;
+
+  const { data } = await axios.get<DiscordMessage[]>(
+    `${DISCORD_API_BASE}/channels/${channelId}/messages${query}`,
+    { headers: getBotHeaders() },
+  );
+
+  // Discord returns newest-first; reverse so commands execute in chronological order
+  return data.reverse();
+}
+
+export async function reactToDiscordMessage(
+  messageId: string,
+  emoji: string,
+  channelId = ENV_VARS.DISCORD_SNIPER_CHANNEL_ID || "",
+): Promise<void> {
+  if (!channelId || !ENV_VARS.DISCORD_BOT_TOKEN) return;
+
+  const encodedEmoji = encodeURIComponent(emoji);
+  await axios.put(
+    `${DISCORD_API_BASE}/channels/${channelId}/messages/${messageId}/reactions/${encodedEmoji}/@me`,
+    null,
+    { headers: getBotHeaders() },
+  );
+}
+
+export async function sendDiscordSniperEmbed(
+  embed: DiscordEmbed,
+  channelId = ENV_VARS.DISCORD_SNIPER_CHANNEL_ID || "",
+): Promise<void> {
+  if (!channelId || !ENV_VARS.DISCORD_BOT_TOKEN) return;
+
+  try {
+    await axios.post(
+      `${DISCORD_API_BASE}/channels/${channelId}/messages`,
+      { embeds: [embed] },
+      { headers: getBotHeaders() },
+    );
+  } catch (err) {
+    console.error("Failed to send Sniper embed:", (err as Error).message);
+    await sendErrorToDiscord(err, "SNIPER DISCORD ERROR");
+  }
+}
